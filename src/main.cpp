@@ -5,12 +5,11 @@
 #include <LiquidCrystal_I2C.h>
 
 const byte POWER = 4, START = 12, RELAY = A0, POT = A2, LIGHT = A1, LED = A3;
-const byte PWM = 5, IN1 = 6, IN2 = 7, STBY = 8, TRIG = 9, ECHO = 10;
+const byte PWM = 5, IN1 = 6, DOOR_LED = 7, STBY = 8, TRIG = 9, ECHO = 10;
 const byte SERVO = 3, BUZZER = 13, RING = 11, DHT_PIN = 2;
 const byte PIXELS = 16;             // LEDs used for progress.
 const byte RING_FRAME_PIXELS = 48;  // Clear extra LEDs beyond the progress display.
 const byte OPEN_ANGLE = 0, CLOSED_ANGLE = 90;
-const bool USE_LIGHT_SENSOR = false;
 const int LIGHT_CLOSED_MAX = 300;   // Calibrate A1 with the door open/closed.
 const float TARGET_RH = 60.0, MAX_DONE_TEMP = 35.0;
 const unsigned long MIN_FAN_MS = 10000UL, HOLD_MS = 6000UL;
@@ -73,11 +72,16 @@ void stopFan() {
   digitalWrite(RELAY, LOW);          // SZH-EK093 jumper H.
 }
 
+void moveDoor(byte angle) {
+  door.write(angle);
+  digitalWrite(DOOR_LED, angle == OPEN_ANGLE ? LOW : HIGH);
+}
+
 void fail(const char *reason, unsigned long now) {
   stopFan();
   holding = false;
   fault = reason;
-  door.write(OPEN_ANGLE);
+  moveDoor(OPEN_ANGLE);
   enter(FAULT, now);
 }
 
@@ -119,10 +123,10 @@ void updateCycle(unsigned long now, bool startPressed) {
       if (!closedAfterGesture && now - entered < DOOR_MS) break;
       if (handGesture(now)) {
         closedAfterGesture = false;
-        door.write(OPEN_ANGLE);
+        moveDoor(OPEN_ANGLE);
         enter(OPENING, now);
       } else if (startPressed && closedAfterGesture) {
-        if (USE_LIGHT_SENSOR && analogRead(LIGHT) > LIGHT_CLOSED_MAX) {
+        if (analogRead(LIGHT) > LIGHT_CLOSED_MAX) {
           fail("DOOR", now);
         } else if (!fresh(now) || !sampleValid) {
           fail("DHT", now);
@@ -139,24 +143,37 @@ void updateCycle(unsigned long now, bool startPressed) {
       break;
     case OPEN:
       if (handGesture(now)) {
-        door.write(CLOSED_ANGLE);
+        // Confirm the open-door light signal before accepting a dark reading.
+        if (analogRead(LIGHT) <= LIGHT_CLOSED_MAX) {
+          fail("DOOR", now);
+          break;
+        }
+        moveDoor(CLOSED_ANGLE);
         enter(CLOSING, now);
       }
       break;
     case CLOSING:
       if (now - entered >= DOOR_MS) {
+        if (analogRead(LIGHT) > LIGHT_CLOSED_MAX) {
+          fail("DOOR", now);
+          break;
+        }
         closedAfterGesture = true;
         enter(READY, now);
       }
       break;
     case RELAY_WAIT:
+      if (analogRead(LIGHT) > LIGHT_CLOSED_MAX) {
+        fail("DOOR", now);
+        break;
+      }
       if (now - entered >= RELAY_MS) {
         initialHumidity = humidity;
         dryStarted = lastTick = now;
         fanTime = finishedTime = 0;
         holding = false;
         digitalWrite(IN1, HIGH);
-        digitalWrite(IN2, LOW);
+        // TB6612 AIN2 is tied to GND for one-way fan operation.
         digitalWrite(STBY, HIGH);
         enter(DRYING, now);
       }
@@ -166,7 +183,7 @@ void updateCycle(unsigned long now, bool startPressed) {
       lastTick = now;
       if (!fresh(now)) { fail("DHT", now); break; }
       if (now - dryStarted >= MAX_DRY_MS) { fail("TIMEOUT", now); break; }
-      if (USE_LIGHT_SENSOR && analogRead(LIGHT) > LIGHT_CLOSED_MAX) {
+      if (analogRead(LIGHT) > LIGHT_CLOSED_MAX) {
         fail("DOOR", now);
         break;
       }
@@ -201,9 +218,13 @@ void updateCycle(unsigned long now, bool startPressed) {
     }
     case DONE:
       if (now - entered >= DONE_SOUND_MS) {
-        door.write(OPEN_ANGLE);
+        moveDoor(OPEN_ANGLE);
         if (now - entered >= DONE_SOUND_MS + DOOR_MS && handGesture(now)) {
-          door.write(CLOSED_ANGLE);
+          if (analogRead(LIGHT) <= LIGHT_CLOSED_MAX) {
+            fail("DOOR", now);
+            break;
+          }
+          moveDoor(CLOSED_ANGLE);
           enter(CLOSING, now);
         }
       }
@@ -211,7 +232,7 @@ void updateCycle(unsigned long now, bool startPressed) {
     case ABORT:
       if (now - entered >= ABORT_SOUND_MS) {
         noTone(BUZZER);
-        door.write(OPEN_ANGLE);
+        moveDoor(OPEN_ANGLE);
         enter(OFF, now);
       }
       break;
@@ -245,6 +266,9 @@ void updateDisplay(unsigned long now) {
     if (state == READY && closedAfterGesture) lcdLine(0, "PRESS START");
     if (valid) snprintf(row, sizeof(row), "T:%dC RH:%d%%", (int)temp, (int)humidity);
     else snprintf(row, sizeof(row), "T:-- RH:--");
+    if (state == OPEN || state == FAULT || (state == READY && closedAfterGesture)) {
+      snprintf(row, sizeof(row), "Light %d / %d", analogRead(LIGHT), LIGHT_CLOSED_MAX);
+    }
     lcdLine(1, state == OFF ? "" : row);
   }
 
@@ -288,12 +312,14 @@ void setup() {
   Serial.begin(115200);
   powerButton.begin();
   startButton.begin();
-  const byte outputs[] = {RELAY, PWM, IN1, IN2, STBY, TRIG, BUZZER};
+  const byte outputs[] = {RELAY, PWM, IN1, STBY, TRIG, BUZZER};
   for (byte pin : outputs) {
     digitalWrite(pin, LOW);
     pinMode(pin, OUTPUT);
   }
   stopFan();
+  digitalWrite(DOOR_LED, HIGH);
+  pinMode(DOOR_LED, OUTPUT);
   digitalWrite(LED, HIGH);
   pinMode(LED, OUTPUT);
   pinMode(ECHO, INPUT);
@@ -317,12 +343,12 @@ void loop() {
   bool startPressed = startButton.pressed(now);
   if (powerPressed && state != ABORT) {
     if (!door.attached()) {
-      door.write(state == OFF ? CLOSED_ANGLE : OPEN_ANGLE);
+      moveDoor(state == OFF ? CLOSED_ANGLE : OPEN_ANGLE);
       door.attach(SERVO);
     }
     if (state == OFF) {
       digitalWrite(LED, LOW);
-      door.write(CLOSED_ANGLE);
+      moveDoor(CLOSED_ANGLE);
       gestureReady = true;
       farCount = 0;
       sampled = sampleValid = false;
@@ -334,7 +360,7 @@ void loop() {
       if (drying) {
         enter(ABORT, now);
       } else {
-        door.write(state == DONE ? CLOSED_ANGLE : OPEN_ANGLE);
+        moveDoor(state == DONE ? CLOSED_ANGLE : OPEN_ANGLE);
         enter(OFF, now);
       }
     }
