@@ -1,11 +1,9 @@
 #include <Servo.h>
 #include <DHT.h>
 #include <Adafruit_NeoPixel.h>
-#include <Wire.h>
-#include <LiquidCrystal_I2C.h>
 
 const byte POWER = 4, START = 12, RELAY = A0, POT = A2, LIGHT = A1, LED = A3;
-const byte PWM = 5, IN1 = 6, DOOR_LED = 7, STBY = 8, TRIG = 9, ECHO = 10;
+const byte PWM = 5, IN1 = 6, IN2 = 7, DOOR_LED = A4, STBY = 8, TRIG = 9, ECHO = 10;
 const byte SERVO = 3, BUZZER = 13, RING = 11, DHT_PIN = 2;
 const byte PIXELS = 16;             // LEDs used for progress.
 const byte RING_FRAME_PIXELS = 48;  // Clear extra LEDs beyond the progress display.
@@ -46,7 +44,6 @@ Button powerButton{POWER, HIGH, HIGH, 0}, startButton{START, HIGH, HIGH, 0};
 Servo door;
 DHT dht(DHT_PIN, DHT22);
 Adafruit_NeoPixel ring(RING_FRAME_PIXELS, RING, NEO_GRB + NEO_KHZ800);
-LiquidCrystal_I2C lcd(0x27, 16, 2);
 
 State state = OFF;
 unsigned long entered, lastRead, lastGood, lastPing, lastOutput, dryStarted, belowSince;
@@ -56,7 +53,7 @@ int motorPwm = 0;
 int progress = 0;
 byte nearCount = 0, farCount = 0;
 bool gestureReady = true, closedAfterGesture = false;
-bool sampled = false, sampleValid = false, holding = false, lcdActive = false;
+bool sampled = false, sampleValid = false, holding = false;
 const char *fault = "-";
 
 void enter(State next, unsigned long now) {
@@ -173,7 +170,7 @@ void updateCycle(unsigned long now, bool startPressed) {
         fanTime = finishedTime = 0;
         holding = false;
         digitalWrite(IN1, HIGH);
-        // TB6612 AIN2 is tied to GND for one-way fan operation.
+        digitalWrite(IN2, LOW);
         digitalWrite(STBY, HIGH);
         enter(DRYING, now);
       }
@@ -244,34 +241,9 @@ void updateCycle(unsigned long now, bool startPressed) {
   }
 }
 
-void lcdLine(byte row, const char *message) {
-  lcd.setCursor(0, row);
-  byte length = strlen(message);
-  for (byte i = 0; i < 16; ++i) lcd.write(i < length ? message[i] : ' ');
-}
-
 void updateDisplay(unsigned long now) {
   bool valid = fresh(now);
   unsigned long elapsed = state == DRYING ? now - dryStarted : finishedTime;
-  if (lcdActive) {
-    char row[24];
-    if (state == FAULT) snprintf(row, sizeof(row), "ERR %s", fault);
-    else if (state == DRYING && holding) {
-      unsigned long left = (HOLD_MS - min(HOLD_MS, now - belowSince) + 999) / 1000;
-      snprintf(row, sizeof(row), "CHECK %lus %d%%", left, progress);
-    } else if (state == DRYING) {
-      snprintf(row, sizeof(row), "%lus %d%%", elapsed / 1000, progress);
-    } else snprintf(row, sizeof(row), "%s", names[state]);
-    lcdLine(0, row);
-    if (state == READY && closedAfterGesture) lcdLine(0, "PRESS START");
-    if (valid) snprintf(row, sizeof(row), "T:%dC RH:%d%%", (int)temp, (int)humidity);
-    else snprintf(row, sizeof(row), "T:-- RH:--");
-    if (state == OPEN || state == FAULT || (state == READY && closedAfterGesture)) {
-      snprintf(row, sizeof(row), "Light %d / %d", analogRead(LIGHT), LIGHT_CLOSED_MAX);
-    }
-    lcdLine(1, state == OFF ? "" : row);
-  }
-
   byte lit = state == DONE ? PIXELS : (state == DRYING ? (long)progress * PIXELS / 100 : 0);
   static byte lastLit = 255;
   if (lit != lastLit) {
@@ -312,7 +284,7 @@ void setup() {
   Serial.begin(115200);
   powerButton.begin();
   startButton.begin();
-  const byte outputs[] = {RELAY, PWM, IN1, STBY, TRIG, BUZZER};
+  const byte outputs[] = {RELAY, PWM, IN1, IN2, STBY, TRIG, BUZZER};
   for (byte pin : outputs) {
     digitalWrite(pin, LOW);
     pinMode(pin, OUTPUT);
@@ -327,13 +299,6 @@ void setup() {
   ring.begin();
   ring.clear();
   ring.show();
-  Wire.begin();
-  Wire.beginTransmission(0x27);
-  lcdActive = Wire.endTransmission() == 0;
-  if (lcdActive) {
-    lcd.init();
-    lcd.backlight();
-  }
   enter(OFF, millis());
 }
 
